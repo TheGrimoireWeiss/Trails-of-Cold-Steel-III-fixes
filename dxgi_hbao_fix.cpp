@@ -32,6 +32,8 @@ struct Config {
     float    dilateDepthEps   = 0.00012f;
     bool     maskEyes         = true;
     bool     maskFaceParts    = true;
+    bool     splineStutterFix = true;
+    bool     disableMotionBlur = true;
     int      toggleKey        = VK_F10; // 0x79
     int      reloadIniKey     = VK_F11; // 0x7A
     bool     toggleBeep       = true;
@@ -96,6 +98,9 @@ static void LoadConfig() {
     g_cfg.dilateDepthEps   = ReadIniFloat(L"HBAOFaceFix", L"DilateDepthEpsilon", 0.00012f);
     g_cfg.maskEyes         = ReadIniInt(L"HBAOFaceFix", L"MaskEyes", 1) != 0;
     g_cfg.maskFaceParts    = ReadIniInt(L"HBAOFaceFix", L"MaskFaceParts", 1) != 0;
+
+    g_cfg.splineStutterFix  = ReadIniInt(L"SplineStutterFix", L"Enabled", 1) != 0;
+    g_cfg.disableMotionBlur = ReadIniInt(L"MotionBlurFix", L"Enabled", 1) != 0;
 
     g_cfg.toggleKey        = ReadIniInt(L"Hotkeys", L"ToggleKey", VK_F10);
     g_cfg.reloadIniKey     = ReadIniInt(L"Hotkeys", L"ReloadIniKey", VK_F11);
@@ -1534,9 +1539,15 @@ static void PollHotkeys() {
     if (g_cfg.reloadIniKey != 0) {
         bool down = (GetAsyncKeyState(g_cfg.reloadIniKey) & 0x8000) != 0;
         if (down && !g_prevReloadDown) {
+            bool prevSplineFix = g_cfg.splineStutterFix;
+            bool prevMBlurFix  = g_cfg.disableMotionBlur;
             LoadConfig();
-            LogMsg("Reloaded hbao_face_fix.ini (Enabled=%d, MaskStrength=%.2f, Dilate=%d)",
-                   (int)g_cfg.enabled, g_cfg.maskStrength, g_cfg.edgeDilatePixels);
+            bool needRestart = (g_cfg.splineStutterFix != prevSplineFix) ||
+                               (g_cfg.disableMotionBlur != prevMBlurFix);
+            LogMsg("Reloaded hbao_face_fix.ini (Enabled=%d, MaskStrength=%.2f, Dilate=%d, SplineStutterFix=%d, DisableMotionBlur=%d%s)",
+                   (int)g_cfg.enabled, g_cfg.maskStrength, g_cfg.edgeDilatePixels,
+                   (int)g_cfg.splineStutterFix, (int)g_cfg.disableMotionBlur,
+                   needRestart ? " [restart required]" : "");
             PlayAsyncBeep(660);
         }
         g_prevReloadDown = down;
@@ -1872,6 +1883,296 @@ static bool PatchModuleIAT(HMODULE hMod, const char* dllName, const char* funcNa
 
 static std::atomic<bool> g_iatHooked{false};
 
+// ----------------------------------------------------------------------------
+// Crossbell Harbor District (c0800) Spline / Bullet Physics Stutter Fix
+// ----------------------------------------------------------------------------
+// Fixes two stacked engine bugs in ed8_3_PC.exe that freeze the Main Thread
+// for 60-120 ms every few seconds in Crossbell Harbor District (c0800):
+//   1. CharWork::updateMove (spline branch): passes an uninitialized Vec3
+//      outPos to SplineMove::step, which returns 1 without writing outPos on
+//      spline completion, yet updateMove still runs checkContactTest(curPos,
+//      outPos) before discarding the result on `test dil, dil`.
+//      Fix (3 bytes in-place): `test r14b, r14b` -> `or r14b, dil` so the
+//      existing `jnz` skips checkContactTest whenever finished != 0 (r14 is
+//      dead after this check; dil is preserved).
+//   2. CharWork::checkContactTest: multiplies distSq (squared distance!) by
+//      10.0f BEFORE calling sqrtf(distSq), causing numSweepSubdivisions to
+//      explode quadratically (e.g. ~416,000 Bullet tests at ~204 m from
+//      origin).
+//      Fix (25 bytes in-place): compute `sqrtss xmm0, xmm0` first, then
+//      multiply `dist * 10.0f` linearly (exact 25-byte drop-in replacement).
+// ----------------------------------------------------------------------------
+static uint8_t* FindUniquePattern(uint8_t* base, size_t size,
+                                  const uint8_t* pat, const char* mask, size_t patLen,
+                                  int* outCount) {
+    uint8_t* match = nullptr;
+    int count = 0;
+    if (size < patLen) {
+        if (outCount) *outCount = 0;
+        return nullptr;
+    }
+    const size_t limit = size - patLen;
+    for (size_t i = 0; i <= limit; ++i) {
+        if (mask[0] == 'x' && base[i] != pat[0]) continue;
+        bool ok = true;
+        for (size_t j = 1; j < patLen; ++j) {
+            if (mask[j] == 'x' && base[i + j] != pat[j]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            match = base + i;
+            if (++count > 1) break;
+        }
+    }
+    if (outCount) *outCount = count;
+    return (count == 1) ? match : nullptr;
+}
+
+static bool WriteProtectedCode(uint8_t* dst, const uint8_t* src, size_t len) {
+    DWORD oldProt = 0;
+    if (!VirtualProtect(dst, len, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+    memcpy(dst, src, len);
+    FlushInstructionCache(GetCurrentProcess(), dst, len);
+    DWORD dummy = 0;
+    VirtualProtect(dst, len, oldProt, &dummy);
+    return true;
+}
+
+static void ApplySplineStutterFix() {
+    if (!g_cfg.splineStutterFix) {
+        LogMsg("SplineStutterFix: disabled via hbao_face_fix.ini");
+        return;
+    }
+
+    HMODULE exeMod = GetModuleHandleW(nullptr);
+    if (!exeMod) return;
+    auto* base = (uint8_t*)exeMod;
+    auto* dos  = (const IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    auto* nt   = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+
+    const auto* sec = IMAGE_FIRST_SECTION(nt);
+    uint8_t* textPtr = nullptr;
+    size_t   textLen = 0;
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if ((sec[i].Characteristics & IMAGE_SCN_CNT_CODE) && sec[i].Misc.VirtualSize > 0x10000) {
+            textPtr = base + sec[i].VirtualAddress;
+            textLen = sec[i].Misc.VirtualSize;
+            break;
+        }
+    }
+    if (!textPtr) {
+        LogMsg("SplineStutterFix: no executable code section found; skipping");
+        return;
+    }
+
+    const uintptr_t imgStart = (uintptr_t)base;
+    const uintptr_t imgEnd   = imgStart + nt->OptionalHeader.SizeOfImage;
+
+    // --- Patch #1: CharWork::updateMove spline completion guard (3 bytes in-place) ---
+    // 45 84 F6                test  r14b, r14b
+    // 0F 85 ?? ?? 00 00       jnz   <skip_contact_test>
+    // F3 0F 58 F0             addss xmm6, xmm0
+    // F3 0F 11 44 24 78       movss [rsp+0x78], xmm0
+    // F3 44 0F 58 D1          addss xmm10, xmm1
+    // F3 0F 11 4C 24 7C       movss [rsp+0x7C], xmm1
+    static const uint8_t kSig1[] = {
+        0x45,0x84,0xF6,
+        0x0F,0x85,0x00,0x00,0x00,0x00,
+        0xF3,0x0F,0x58,0xF0,
+        0xF3,0x0F,0x11,0x44,0x24,0x78,
+        0xF3,0x44,0x0F,0x58,0xD1,
+        0xF3,0x0F,0x11,0x4C,0x24,0x7C
+    };
+    static const char kMask1[] = "xxxxx??xxxxxxxxxxxxxxxxxxxxxxx";
+    static_assert(sizeof(kMask1) - 1 == sizeof(kSig1), "kMask1 length mismatch");
+
+    int cnt1 = 0;
+    uint8_t* p1 = FindUniquePattern(textPtr, textLen, kSig1, kMask1, sizeof(kSig1), &cnt1);
+    bool applied1 = false;
+    if (p1) {
+        // Replace `test r14b, r14b` (45 84 F6) with `or r14b, dil` (41 08 FE)
+        static const uint8_t kPatch1[3] = { 0x41, 0x08, 0xFE };
+        applied1 = WriteProtectedCode(p1, kPatch1, sizeof(kPatch1));
+        LogMsg("SplineStutterFix Patch #1 (updateMove spline completion): %s at RVA +0x%X",
+               applied1 ? "APPLIED" : "FAILED (VirtualProtect)",
+               (unsigned)(p1 - base));
+    } else {
+        LogMsg("SplineStutterFix Patch #1: signature count=%d (skipping)", cnt1);
+    }
+
+    // --- Patch #2: CharWork::checkContactTest linear sqrt(distSq)*10 (25 bytes in-place) ---
+    // F3 0F 58 C1             addss     xmm0, xmm1              ; xmm0 = distSq
+    // 0F 28 C8                movaps    xmm1, xmm0
+    // F3 0F 59 0D ?? ?? ?? ?? mulss     xmm1, [rip+disp10]      ; BUG: distSq * 10.0f
+    // F3 0F 2C F1             cvttss2si esi, xmm1
+    // 3B F3                   cmp       esi, ebx                ; ebx = 1
+    // 0F 4C F3                cmovl     esi, ebx
+    // E8 ?? ?? ?? ??          call      sqrtf
+    // F3 0F 10 25 ?? ?? ?? ?? movss     xmm4, [rip+disp1]       ; 1.0f
+    // F3 0F 5E E0             divss     xmm4, xmm0
+    static const uint8_t kSig2[] = {
+        0xF3,0x0F,0x58,0xC1,
+        0x0F,0x28,0xC8,
+        0xF3,0x0F,0x59,0x0D,0x00,0x00,0x00,0x00,
+        0xF3,0x0F,0x2C,0xF1,
+        0x3B,0xF3,
+        0x0F,0x4C,0xF3,
+        0xE8,0x00,0x00,0x00,0x00,
+        0xF3,0x0F,0x10,0x25,0x00,0x00,0x00,0x00,
+        0xF3,0x0F,0x5E,0xE0
+    };
+    static const char kMask2[] = "xxxxxxxxxxx????xxxxxxxxxx????xxxx????xxxx";
+    static_assert(sizeof(kMask2) - 1 == sizeof(kSig2), "kMask2 length mismatch");
+
+    int cnt2 = 0;
+    uint8_t* p2 = FindUniquePattern(textPtr, textLen, kSig2, kMask2, sizeof(kSig2), &cnt2);
+    bool applied2 = false;
+    if (p2) {
+        int32_t disp10 = 0, disp1 = 0;
+        memcpy(&disp10, p2 + 11, 4);
+        memcpy(&disp1,  p2 + 33, 4);
+        uintptr_t addr10 = (uintptr_t)(p2 + 15) + (intptr_t)disp10;
+        uintptr_t addr1  = (uintptr_t)(p2 + 37) + (intptr_t)disp1;
+        bool constsValid = (addr10 >= imgStart && addr10 + 4 <= imgEnd &&
+                            addr1  >= imgStart && addr1  + 4 <= imgEnd &&
+                            *(const float*)addr10 == 10.0f &&
+                            *(const float*)addr1  == 1.0f);
+        if (constsValid) {
+            // 25-byte drop-in replacement at p2 + 4:
+            //   +0  F3 0F 51 C0              sqrtss    xmm0, xmm0
+            //   +4  F3 0F 10 0D [disp10-1]   movss     xmm1, [rip + disp10 - 1]  ; 10.0f
+            //   +12 F3 0F 59 C8              mulss     xmm1, xmm0                ; dist * 10.0f
+            //   +16 F3 0F 2C F1              cvttss2si esi, xmm1
+            //   +20 3B F3                    cmp       esi, ebx
+            //   +22 0F 4C F3                 cmovl     esi, ebx
+            int32_t newDisp10 = disp10 - 1;
+            uint8_t patch2[25] = {
+                0xF3,0x0F,0x51,0xC0,
+                0xF3,0x0F,0x10,0x0D, 0,0,0,0,
+                0xF3,0x0F,0x59,0xC8,
+                0xF3,0x0F,0x2C,0xF1,
+                0x3B,0xF3,
+                0x0F,0x4C,0xF3
+            };
+            memcpy(patch2 + 8, &newDisp10, 4);
+            applied2 = WriteProtectedCode(p2 + 4, patch2, sizeof(patch2));
+            LogMsg("SplineStutterFix Patch #2 (checkContactTest linear dist*10): %s at RVA +0x%X (10.0f @ +0x%X)",
+                   applied2 ? "APPLIED" : "FAILED (VirtualProtect)",
+                   (unsigned)((p2 + 4) - base),
+                   (unsigned)(addr10 - imgStart));
+        } else {
+            LogMsg("SplineStutterFix Patch #2: constant verification failed (skipping)");
+        }
+    } else {
+        LogMsg("SplineStutterFix Patch #2: signature count=%d (skipping)", cnt2);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Optional Motion Blur Removal (Backport of Cold Steel IV's DisableMotionBlur)
+// ----------------------------------------------------------------------------
+// Disables full-screen previous-frame accumulation motion blur (blurType == 1),
+// matching PH3's official <DisableMotionBlur> option added in Cold Steel IV
+// while keeping intentional battle/encounter radial zoom blurs (types 2/3/4)
+// completely untouched:
+//   M1 (1 byte in-place): skips activating blurType == 1 during fast running/
+//      dashing so blurActive stays 0 and the per-frame backbuffer copy is also
+//      avoided.
+//   M2 (2 bytes in-place): skips rendering blurType == 1 in renderBlur even if
+//      triggered via a script call (0x3D599E -> startBlur).
+// ----------------------------------------------------------------------------
+static void ApplyMotionBlurFix() {
+    if (!g_cfg.disableMotionBlur) {
+        LogMsg("MotionBlurFix: disabled via hbao_face_fix.ini");
+        return;
+    }
+
+    HMODULE exeMod = GetModuleHandleW(nullptr);
+    if (!exeMod) return;
+    auto* base = (uint8_t*)exeMod;
+    auto* dos  = (const IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    auto* nt   = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+
+    const auto* sec = IMAGE_FIRST_SECTION(nt);
+    uint8_t* textPtr = nullptr;
+    size_t   textLen = 0;
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if ((sec[i].Characteristics & IMAGE_SCN_CNT_CODE) && sec[i].Misc.VirtualSize > 0x10000) {
+            textPtr = base + sec[i].VirtualAddress;
+            textLen = sec[i].Misc.VirtualSize;
+            break;
+        }
+    }
+    if (!textPtr) {
+        LogMsg("MotionBlurFix: no executable code section found; skipping");
+        return;
+    }
+
+    // --- Patch M1: Gameplay dash/sprint startBlur(type=1) guard (1 byte in-place) ---
+    // 39 B9 E4 45 00 00        cmp   [rcx+0x45E4], edi
+    // 75 50                    jnz   +0x50                 -> patch 75 -> EB (jmp +0x50)
+    // F3 0F 10 05 ?? ?? ?? ??  movss xmm0, [rip+...]
+    // B8 FF FF 00 00           mov   eax, 0xFFFF
+    // F3 0F 10 1D ?? ?? ?? ??  movss xmm3, [rip+...]
+    // BA 01 00 00 00           mov   edx, 1
+    static const uint8_t kSigM1[] = {
+        0x39,0xB9,0xE4,0x45,0x00,0x00,
+        0x75,0x50,
+        0xF3,0x0F,0x10,0x05,0x00,0x00,0x00,0x00,
+        0xB8,0xFF,0xFF,0x00,0x00,
+        0xF3,0x0F,0x10,0x1D,0x00,0x00,0x00,0x00,
+        0xBA,0x01,0x00,0x00,0x00
+    };
+    static const char kMaskM1[] = "xxxxxxxxxxxx????xxxxxxxxx????xxxxx";
+    static_assert(sizeof(kMaskM1) - 1 == sizeof(kSigM1), "kMaskM1 length mismatch");
+
+    int cnt1 = 0;
+    uint8_t* m1 = FindUniquePattern(textPtr, textLen, kSigM1, kMaskM1, sizeof(kSigM1), &cnt1);
+    if (m1) {
+        static const uint8_t kPatchM1[1] = { 0xEB }; // jnz +0x50 -> jmp +0x50
+        bool ok = WriteProtectedCode(m1 + 6, kPatchM1, sizeof(kPatchM1));
+        LogMsg("MotionBlurFix Patch M1 (dash/run blurType=1 trigger): %s at RVA +0x%X",
+               ok ? "APPLIED" : "FAILED (VirtualProtect)",
+               (unsigned)((m1 + 6) - base));
+    } else {
+        LogMsg("MotionBlurFix Patch M1: signature count=%d (skipping)", cnt1);
+    }
+
+    // --- Patch M2: renderBlur blurType == 1 skip (2 bytes in-place) ---
+    // 41 0F B7 86 E2 45 00 00  movzx eax, word ptr [r14+0x45E2]
+    // 66 83 F8 01              cmp   ax, 1
+    // 0F 85 C0 00 00 00        jnz   +0xC0                 -> patch 0F 85 -> 90 E9 (nop; jmp +0xC0)
+    // E8 ?? ?? ?? ??           call  GetPH3Settings
+    // 8B 58 10                 mov   ebx, [rax+0x10]
+    static const uint8_t kSigM2[] = {
+        0x41,0x0F,0xB7,0x86,0xE2,0x45,0x00,0x00,
+        0x66,0x83,0xF8,0x01,
+        0x0F,0x85,0xC0,0x00,0x00,0x00,
+        0xE8,0x00,0x00,0x00,0x00,
+        0x8B,0x58,0x10
+    };
+    static const char kMaskM2[] = "xxxxxxxxxxxxxxxxxxx????xxx";
+    static_assert(sizeof(kMaskM2) - 1 == sizeof(kSigM2), "kMaskM2 length mismatch");
+
+    int cnt2 = 0;
+    uint8_t* m2 = FindUniquePattern(textPtr, textLen, kSigM2, kMaskM2, sizeof(kSigM2), &cnt2);
+    if (m2) {
+        static const uint8_t kPatchM2[2] = { 0x90, 0xE9 }; // jnz +0xC0 -> nop; jmp +0xC0
+        bool ok = WriteProtectedCode(m2 + 12, kPatchM2, sizeof(kPatchM2));
+        LogMsg("MotionBlurFix Patch M2 (renderBlur blurType=1 pass): %s at RVA +0x%X",
+               ok ? "APPLIED" : "FAILED (VirtualProtect)",
+               (unsigned)((m2 + 12) - base));
+    } else {
+        LogMsg("MotionBlurFix Patch M2: signature count=%d (skipping)", cnt2);
+    }
+}
+
 static void InstallExeIatHooks() {
     if (g_iatHooked.load(std::memory_order_acquire)) return;
     HMODULE exeMod = GetModuleHandleW(nullptr);
@@ -1910,9 +2211,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID) {
                 fclose(f);
             }
         }
-        LogMsg("Config loaded: Enabled=%d, MaskStrength=%.2f, DepthEps=%.7f, ToggleKey=0x%X",
-               (int)g_cfg.enabled, g_cfg.maskStrength, g_cfg.depthEpsilon, g_cfg.toggleKey);
+        LogMsg("Config loaded: Enabled=%d, MaskStrength=%.2f, DepthEps=%.7f, SplineStutterFix=%d, DisableMotionBlur=%d, ToggleKey=0x%X",
+               (int)g_cfg.enabled, g_cfg.maskStrength, g_cfg.depthEpsilon,
+               (int)g_cfg.splineStutterFix, (int)g_cfg.disableMotionBlur, g_cfg.toggleKey);
 
+        ApplySplineStutterFix();
+        ApplyMotionBlurFix();
         InstallExeIatHooks();
     }
     return TRUE;
